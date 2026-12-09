@@ -9,6 +9,8 @@ from unittest.mock import patch
 import pytest
 import requests
 
+from alert_label_rules import AlertLabelExtractionRuleset
+from alert_parser import DEFAULT_ALERT_PARSER, AlertParser
 import poller as poller_mod
 from models import Alert, AlertIdentityKey
 from poller import AlertDeduplicator, CrowdsecPoller
@@ -31,9 +33,14 @@ class DummyConfig:
     alert_dedup_window_size: int = 50_000
     scenario_rewriter: ScenarioRewriter | None = None
 
+def _default_alert_parse(raw: dict) -> Alert:
+    return DEFAULT_ALERT_PARSER.parse(raw)
+
+def _alert_deduplicator(capacity: int = 100) -> AlertDeduplicator:
+    return AlertDeduplicator(capacity=capacity, parse_func=_default_alert_parse)
 
 def _poller(batch_size: int = 2, window: int = 50_000, scenario_rewriter: ScenarioRewriter | None = None) -> CrowdsecPoller:
-    return CrowdsecPoller(DummyConfig(batch_size=batch_size, alert_dedup_window_size=window, scenario_rewriter=scenario_rewriter))
+    return CrowdsecPoller(DummyConfig(batch_size=batch_size, alert_dedup_window_size=window, scenario_rewriter=scenario_rewriter), parse_func=_default_alert_parse)
 
 
 def _fetch_sequence(pages: list[list]):
@@ -48,15 +55,15 @@ def _fetch_sequence(pages: list[list]):
 
 class TestAlertDeduplicator:
     def test_duplicate_is_suppressed_before_reparsing(self, raw_alert):
-        dedup = AlertDeduplicator(capacity=100)
+        dedup = _alert_deduplicator(capacity=100)
         alert = raw_alert(alert_id=1, uuid="u1")
         assert dedup.process(alert) is not None
-        with patch.object(poller_mod.Alert, "parse", wraps=poller_mod.Alert.parse) as spy:
+        with patch.object(AlertParser, "parse", wraps=AlertParser.parse) as spy:
             assert dedup.process(alert) is None  # same identity -> suppressed
             spy.assert_not_called()              # ... and not re-parsed
 
     def test_capacity_evicts_the_oldest(self, raw_alert):
-        dedup = AlertDeduplicator(capacity=2)
+        dedup = _alert_deduplicator(capacity=2)
         for i in (1, 2, 3):
             assert dedup.process(raw_alert(alert_id=i, uuid=f"u{i}")) is not None
         dedup.commit()
@@ -66,7 +73,7 @@ class TestAlertDeduplicator:
         assert dedup.process(raw_alert(alert_id=3, uuid="u3")) is None
 
     def test_hit_refreshes_recency_so_the_cold_key_is_evicted(self, raw_alert):
-        dedup = AlertDeduplicator(capacity=2)
+        dedup = _alert_deduplicator(capacity=2)
         dedup.process(raw_alert(alert_id=1, uuid="u1"))
         dedup.process(raw_alert(alert_id=2, uuid="u2"))
         dedup.process(raw_alert(alert_id=1, uuid="u1"))  # hit on 1 refreshes its recency
@@ -76,7 +83,7 @@ class TestAlertDeduplicator:
         assert AlertIdentityKey(2, "u2") not in dedup._uncommitted
 
     def test_commit_and_rollback_are_isolated_snapshots(self, raw_alert):
-        dedup = AlertDeduplicator(capacity=100)
+        dedup = _alert_deduplicator(capacity=100)
         dedup.process(raw_alert(alert_id=1, uuid="u1"))
         dedup.commit()
         dedup.process(raw_alert(alert_id=2, uuid="u2"))  # staged, not committed
@@ -91,7 +98,7 @@ class TestAlertDeduplicator:
         assert dedup._seen_alerts is not dedup._uncommitted
 
     def test_identity_less_alert_is_emitted_and_not_stored(self, raw_alert):
-        dedup = AlertDeduplicator(capacity=100)
+        dedup = _alert_deduplicator(capacity=100)
         first = dedup.process(raw_alert(alert_id=0, uuid=""))
         second = dedup.process(raw_alert(alert_id=0, uuid=""))
         assert first is not None and second is not None  # both pass through
@@ -100,7 +107,8 @@ class TestAlertDeduplicator:
     def test_delegates_parsing_to_the_injected_parse_func(self, raw_alert):
         # the deduplicator parses via an injected callable; here it applies a scenario rewriter
         rewriter = ScenarioRewriter.parse(";^update : .*;capi-update;")
-        dedup = AlertDeduplicator(capacity=100, parse_func=lambda raw: Alert.parse(raw, rewriter))
+        alert_parser = AlertParser(ruleset=None, scenario_rewriter=rewriter)
+        dedup = AlertDeduplicator(capacity=100, parse_func=lambda raw: alert_parser.parse(raw))
         alert = dedup.process(raw_alert(alert_id=1, uuid="u1", scenario="update : +14999/-0 IPs"))
         assert alert is not None
         assert alert.scenario == "capi-update"
@@ -129,7 +137,7 @@ class TestPollAlerts:
         poller._fetch = _fetch_sequence([[raw_alert(alert_id=1, uuid="u1", created_at=T1), raw_alert(alert_id=187187, uuid="", created_at=T2, decisions_count=5)], []])
         poller.poll_alerts()
         poller._fetch = _fetch_sequence([[raw_alert(alert_id=187187, uuid="", created_at=T2, decisions_count=5)], []])
-        with patch.object(poller_mod.Alert, "parse", wraps=poller_mod.Alert.parse) as spy:
+        with patch.object(AlertParser, "parse", wraps=AlertParser.parse) as spy:
             assert poller.poll_alerts() == []
             spy.assert_not_called()  # the duplicate CAPI alert is not re-parsed
 
@@ -175,6 +183,27 @@ class TestPollAlerts:
             [],
         ])
         assert sorted(a.id for a in poller.poll_alerts()) == [200, 201, 300]
+
+    def test_extraction_error_rolls_back_poll_and_allows_retry(self, raw_alert):
+        rules = AlertLabelExtractionRuleset.parse([
+            {"label": "extra", "jsonata_expression": "payload"},
+        ])
+        parser = AlertParser(rules)
+        poller = CrowdsecPoller(DummyConfig(batch_size=2), parse_func=parser.parse)
+        first = raw_alert(alert_id=200, uuid="u200", created_at=T1)
+        second = raw_alert(alert_id=201, uuid="u201", created_at=T2)
+        bad = raw_alert(alert_id=300, uuid="u300", created_at=T3)
+        bad["payload"] = [1, 2]
+        poller._fetch = _fetch_sequence([[first, second], [bad]])
+
+        with pytest.raises(ValueError, match="unsupported type"):
+            poller.poll_alerts()
+        assert poller._deduplicator._seen_alerts == OrderedDict()
+        assert poller._last_alert_created_at is None
+
+        bad["payload"] = "fixed"
+        poller._fetch = _fetch_sequence([[first, second], [bad]])
+        assert [a.id for a in poller.poll_alerts()] == [200, 201, 300]
 
     def test_full_boundary_duplicate_page_does_not_shadow_a_newer_alert(self, raw_alert):
         # Regression for the boundary-page stall: when a full page (== batch_size) of

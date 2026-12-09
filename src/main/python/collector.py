@@ -10,6 +10,7 @@ from config import Config, MetricSet
 from logger import get_logger
 from poller import CrowdsecPoller
 from models import Alert, Allowlist, CommonDecisionOrigin
+from alert_parser import AlertParser
 
 log = get_logger(__name__)
 
@@ -19,6 +20,7 @@ class CrowdsecCollector(Collector):
 
     _poller: CrowdsecPoller
     _metric_sets: set[MetricSet]
+    _parser: AlertParser
 
     _last_allowlist_names: set[str] = set()
     """Names of the allowlists of last poll, to prevent double-counting"""
@@ -39,7 +41,11 @@ class CrowdsecCollector(Collector):
 
     def __init__(self, config: Config) -> None:
         self._config_version = config.version
-        self._poller = CrowdsecPoller(config)
+        self._parser = AlertParser(
+            ruleset=config.label_extraction_rules,
+            scenario_rewriter=config.scenario_rewriter
+        )
+        self._poller = CrowdsecPoller(config, lambda raw_alert: self._parser.parse(raw_alert))
         self._metric_sets = config.metric_sets
         self._metric_decisions_total = TotalCounterCollection(config.metrics_counter_max_count, config.metrics_counter_max_age)
         self._metric_alerts_total = TotalCounterCollection(config.metrics_counter_max_count, config.metrics_counter_max_age)
@@ -227,9 +233,12 @@ class CrowdsecCollector(Collector):
         return m
 
     def _collect_alerts(self, alerts: list[Alert]) -> Metric:
-        m = metrics.alerts()
+        additional_label_keys = self._parser.ruleset.get_additional_labels()
+        m = metrics.alerts(additional_label_keys)
         for a in alerts:
-            m.add_metric(a.metric_label_values(), 1, a.created_at.timestamp())
+            builtin_label_values = a.metric_label_values()
+            additional_label_values = [a.additional_labels[k] for k in additional_label_keys]
+            m.add_metric(builtin_label_values + additional_label_values, 1, a.created_at.timestamp())
         return m
 
     def _collect_alert_created(self, alerts: list[Alert]) -> Metric:

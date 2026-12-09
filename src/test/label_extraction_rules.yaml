@@ -1,0 +1,18 @@
+- label: "scenario"
+  jsonata_expression: |
+    $sort(events[
+      meta[key="message"].value != "Enabling body inspection"
+      and
+      $substring(meta[key="message"].value, 0, 30) != "Inbound Anomaly Score Exceeded"
+      and
+      $substring(meta[key="message"].value, 0, 15) != "Anomaly Scores:"
+      and
+      $substring(meta[key="rule_name"].value, 0, 12) = "native_rule:"
+    ].meta[key="message"].value)[-1]
+- label: "abc"
+  jsonata_expression: |
+    (
+      $s := scenario_hash ?? null ;
+      $s := $s = "" ? null : $s ;
+      $s=null ? $substring($sha256(scenario), 0, 10) : $s
+    )

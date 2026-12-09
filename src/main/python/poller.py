@@ -103,11 +103,11 @@ class AlertDeduplicator:
     _capacity: int
     _seen_alerts: "OrderedDict[AlertIdentityKey, None]"
     _uncommitted: "OrderedDict[AlertIdentityKey, None]"
-    _parse_func: Callable[[dict], Alert | None]
+    _parse_func: Callable[[dict], Alert]
 
     def __init__(self,
-            capacity: int = 50_000,
-            parse_func: Callable[[dict], Alert | None] = lambda raw_alert: Alert.parse(raw_alert, None)
+            parse_func: Callable[[dict], Alert],
+            capacity: int = 50_000
         ) -> None:
         self._capacity = capacity
         self._parse_func = parse_func
@@ -144,7 +144,7 @@ class CrowdsecPoller:
     _deduplicator: AlertDeduplicator
     _batch_size: int
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, parse_func: Callable[[dict], Alert]) -> None:
         self._credentials = _CrowdsecCredentials(config.machine_id, config.machine_password)
         self._http_client = _RawHttpClient(
             base_url=config.lapi_url,
@@ -157,7 +157,7 @@ class CrowdsecPoller:
 
         self._deduplicator = AlertDeduplicator(
             capacity=config.alert_dedup_window_size,
-            parse_func=lambda raw_alert: Alert.parse(raw_alert, config.scenario_rewriter)
+            parse_func=parse_func
         )
         self._batch_size = config.batch_size
 
@@ -209,16 +209,20 @@ class CrowdsecPoller:
         safe_max_batch_count = 100 # firing off more http requests per poll seems broken
         batch_size = self._batch_size
         for batch_no in range(safe_max_batch_count + 1):
-            raw_batch = self._fetch("/v1/alerts" + query_params(ago, batch_size))
+            raw_batch = self._fetch("/v1/alerts" + query_params(ago, batch_size)) or []
             reached_end = len(raw_batch) < batch_size
 
-            raw_batch = [s for a in (raw_batch or []) if (s:=self._deduplicator.process(a)) is not None]
-            alerts += raw_batch
+            parsed_new_batch = [
+                unique_new_alert
+                for raw_alert in raw_batch
+                if (unique_new_alert:=self._deduplicator.process(raw_alert)) is not None
+            ]
+            alerts += parsed_new_batch
 
             if reached_end:
                 break # stop early: next batch will not yield any more results
 
-            if len(raw_batch) == 0:
+            if len(parsed_new_batch) == 0:
                 # Received a full page of duplicates: widen window to try progressing.
                 # This may lead to being OOM-Killed: acceptable.
                 #   - We assume that the server generates the response in a streaming fashion.

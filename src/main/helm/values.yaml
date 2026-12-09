@@ -63,7 +63,24 @@ config:
   alert_dedup_window_size: null # default 50000
   # Ordered sed-style scenario rewrite rules ";regex;replace;flags" (any delimiter as 1st char).
   # Either a list of rule strings, or a single newline-separated string. Default: no rewriting.
-  scenario_rewrites: []
+  scenario_rewrite_rules:
+    - ";^anomaly score out-of-band:.*$;AppSec outband anomaly detected;"
+    - ";^anomaly score in-band:.*$;AppSec inband anomaly detected;"
+    - ";^crowdsecurity/(.+)$;\\1;"
+    - ";^update : \\+[0-9]+/-[0-9]+ IPs$;CAPI-poll;"
+    - ";^Remote Command Execution: (.+)$;\\1;"
+  label_extraction_rules:
+    - label: "scenario"
+      jsonata_expression: |
+        $sort(events[
+          meta[key="message"].value != "Enabling body inspection"
+          and
+          $substring(meta[key="message"].value, 0, 30) != "Inbound Anomaly Score Exceeded"
+          and
+          $substring(meta[key="message"].value, 0, 15) != "Anomaly Scores:"
+          and
+          $substring(meta[key="rule_name"].value, 0, 12) = "native_rule:"
+        ].meta[key="message"].value)[-1]
   metric_sets: default # either a list of values, or a comma-separated string
 
   # required

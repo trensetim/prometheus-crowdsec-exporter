@@ -23,7 +23,9 @@
         "TLS_KEY_FILE": "${workspaceFolder}/src/test/tls/key.pem",
         "AUTH_USERNAME": "test",
         "AUTH_PASSWORD": "test",
-        "METRIC_SETS": "all"
+        "METRIC_SETS": "all",
+        "LABEL_EXTRACTION_RULES": "file:${workspaceFolder}/src/test/label_extraction_rules.yaml",
+        "SCENARIO_REWRITE_RULES": "file:${workspaceFolder}/src/test/scenario_rewrite_rules.sed"
       },
       "envFile": "${workspaceFolder}/src/test/compose/lapi-key.env",
       "preLaunchTask": "prepare-all",

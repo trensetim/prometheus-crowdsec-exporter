@@ -1,3 +1,4 @@
+from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from typing import Type, Any
 from dataclasses import dataclass
@@ -133,49 +134,8 @@ class Alert:
     labels: tuple[str, ...]
     kind: str
 
-    @classmethod
-    def parse(cls: Type["Alert"], raw: dict[str, Any], scenario_rewriter: ScenarioRewriter | None = None) -> "Alert | None":
-        if not isinstance(raw, dict):
-            raise ValueError("Alert is not a dict")
-
-        created_at = parse_datetime_field(raw, "created_at") or datetime.fromtimestamp(0, tz=timezone.utc)
-
-        events = raw.get("events") or []
-        events = tuple(AlertEvent.parse(re) for re in events)
-
-        decisions = raw.get("decisions") or []
-        decisions = tuple(
-            item for rd in decisions
-            if (item := Decision.parse(rd, created_at)) is not None
-        )
-
-        scenario = parse_string_field(raw, "scenario")
-        if scenario_rewriter is not None:
-            scenario = scenario_rewriter.apply(scenario)
-
-        return cls(
-            id = parse_int_field(raw, "id"),
-            uuid = parse_string_field(raw, "uuid", ""),
-            machine_id = parse_string_field(raw, "machine_id", ""),
-            created_at = created_at,
-            scenario = scenario,
-            scenario_hash = parse_string_field(raw, "scenario_hash", ""),
-            scenario_version = parse_string_field(raw, "scenario_version", ""),
-            message = parse_string_field(raw, "message", ""),
-            events_count = parse_int_field(raw, "events_count"),
-            start_at = parse_datetime_field(raw, "start_at") or datetime.fromtimestamp(0, tz=timezone.utc),
-            stop_at = parse_datetime_field(raw, "stop_at") or datetime.fromtimestamp(0, tz=timezone.utc),
-            capacity = parse_int_field(raw, "capacity"),
-            leakspeed = parse_string_field(raw, "leakspeed"),
-            simulated = parse_bool_field(raw, "simulated"),
-            events = events,
-            remediation = parse_bool_field(raw, "remediation"),
-            decisions = decisions,
-            source = AlertSource.parse(raw.get("source")),
-            meta = _parse_meta(raw.get("meta")),
-            labels = tuple(str(l) for l in (raw.get("labels") or []) if l),
-            kind = parse_string_field(raw, "kind"),
-        )
+    additional_labels: dict[str, str]
+    """Additional labels extracted from the raw alert using JSONata expressions."""
 
     def identity_key(self) -> AlertIdentityKey | None:
         return AlertIdentityKey.of(self.id, self.uuid)
@@ -187,6 +147,19 @@ class Alert:
 
     def __hash__(self):
         return hash(self.identity_key())
+
+    @staticmethod
+    def overridable_builtin_labels() -> list[str]:
+        return [
+            # id/uuid must stay as-is because they form the deduplication identity key
+
+            "machine_id",
+            "scenario",
+            "scenario_hash",
+            "scenario_version",
+
+            # maybe in the future: allow overriding subnet/country/as_number/as_name/decision_type/decision_scope...
+        ]
 
     @staticmethod
     def metric_labels() -> list[str]:
@@ -318,7 +291,6 @@ class Alert:
             "as_name",
             "origin"
         ]
-
     def decisions_grand_total_metric_label_values(self) -> Iterable[tuple[list[str],int]]:
         decisions_by_origin = {}
         for d in self.decisions:

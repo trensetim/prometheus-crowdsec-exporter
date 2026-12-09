@@ -5,7 +5,9 @@ from datetime import timedelta
 from typing import Literal
 
 from inotify_simple import INotify, flags
+from yaml import safe_load
 
+from alert_label_rules import AlertLabelExtractionRuleset
 from scenario import ScenarioRewriter
 
 def _read_required_env(key: str) -> str:
@@ -219,6 +221,11 @@ class Config:
     used to collapse high-cardinality dynamic scenario names into a bounded set of labels.
     """
 
+    label_extraction_rules: AlertLabelExtractionRuleset
+    """
+    Rules for extracting or replacing label values from the LAPI HTTP response using JSONata expressions.
+    """
+
     metric_sets: set[MetricSet]
     """Which kinds of metrics to export."""
 
@@ -239,8 +246,6 @@ class Config:
 
         self.alert_dedup_window_size = int(os.getenv("ALERT_DEDUP_WINDOW_SIZE", "50000"))
 
-        self.scenario_rewriter = ScenarioRewriter.parse(os.getenv("SCENARIO_REWRITES", ""))
-
         metrics_counter_max_age_seconds = int(os.getenv("METRICS_COUNTER_MAX_AGE_SECONDS", str(5*60))) # 5min
         self.metrics_counter_max_age = timedelta(seconds=metrics_counter_max_age_seconds)
 
@@ -252,6 +257,9 @@ class Config:
         self.tls = TlsConfig.from_env()
         self.auth = AuthConfig.from_env()
 
+        self.scenario_rewriter = Config._load_scenario_rewrite_rules()
+        self.label_extraction_rules = Config._load_label_extraction_rules()
+
         metric_sets_env = os.getenv("METRIC_SETS", "default")
         if metric_sets_env.lower() == "default":
             metric_sets_env = "exporter, grand_totals, totals, instances, allowlist_totals, allowlist_instances"
@@ -261,3 +269,23 @@ class Config:
             metric_sets_env = "exporter, grand_totals, totals, instances, details, allowlist_totals, allowlist_instances"
 
         self.metric_sets = {_parse_metric_set(s) for s in metric_sets_env.split(",") if s.strip() != ""}
+
+
+    @staticmethod
+    def _load_label_extraction_rules() -> AlertLabelExtractionRuleset:
+        env_str: str = os.getenv("LABEL_EXTRACTION_RULES", "rules: []")
+
+        if env_str.startswith("file:"):
+            env_str = _read_file_content(env_str[5:])
+
+        parsed_yaml: list|dict|None = safe_load(env_str)
+        return AlertLabelExtractionRuleset.parse_optional(parsed_yaml)
+
+    @staticmethod
+    def _load_scenario_rewrite_rules() -> ScenarioRewriter:
+        v: str = os.getenv("SCENARIO_REWRITE_RULES", "")
+
+        if v.startswith("file:"):
+            v = _read_file_content(v[5:])
+
+        return ScenarioRewriter.parse(v)

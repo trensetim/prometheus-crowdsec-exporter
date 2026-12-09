@@ -138,7 +138,8 @@ You can restore them by `prometheus.metricRelabelings: []`.
 | `METRICS_COUNTER_MAX_COUNT`                 | `10000`      | See [high cardinality](#high-cardinality) below                      |
 | `METRICS_COUNTER_MAX_AGE_SECONDS`           | `300` (5min) | See [high cardinality](#high-cardinality) below                      |
 | `ALERT_DEDUP_WINDOW_SIZE`                   | `50000`      | LRU cache size. Should be multiple times `CROWDSEC_LAPI_BATCH_SIZE`  |
-| `SCENARIO_REWRITES`                         | unset        | Newline-separated sed-style scenario rewrite rules. See [scenario rewrites](#scenario-rewrites). |
+| `SCENARIO_REWRITE_RULES`                         | unset        | Newline-separated [sed-style rules](#scenario-rewrites).             |
+| `LABEL_EXTRACTION_RULES`                    | `[]`         | For [additional alert labels](#alert-label-extraction-rules). (YAML) |
 | `METRIC_SETS`                               | `default`    | Comma-separated list. See [metric sets](#metric-sets).               |
 | `TLS_CERT_FILE`                             | unset        | See [tls](#tls). Must be a path itself.                              |
 | `TLS_KEY_FILE`                              | unset        | See [tls](#tls). Must be a path itself.                              |
@@ -199,7 +200,7 @@ Some CrowdSec scenarios embed dynamic, high-cardinality data directly in the sce
 `update : +14999/-0 IPs` (CAPI community-blocklist syncs). Because `scenario` is a label on the
 never-pruned `*_grand_total` counters, every new permutation leaks a permanent time series.
 
-`SCENARIO_REWRITES` lets you normalize these during parsing. It is a newline-separated list of
+`SCENARIO_REWRITE_RULES` lets you normalize these during parsing. It is a newline-separated list of
 sed-style substitution rules applied, in order, to every alert's `scenario`:
 
 ```
@@ -210,10 +211,10 @@ sed-style substitution rules applied, in order, to every alert's `scenario`:
   inside the pattern or replacement (escape a literal delimiter inside a field with a backslash).
 - `pattern` is a Python regular expression; `replacement` supports backreferences (`\1`).
 - `flags` (optional):
-  - `g` replace all matches (default: only the first)
-  - `i` case-insensitive
-  - `m` multi-line
-  - `s` dot matches newlines.
+    - `g` replace all matches (default: only the first)
+    - `i` case-insensitive
+    - `m` multi-line
+    - `s` dot matches newlines.
 
 Example (collapsing the two dynamic scenarios above):
 
@@ -223,8 +224,82 @@ Example (collapsing the two dynamic scenarios above):
 ```
 
 Rewriting applies to the `scenario` label of the alert-level metrics (including the `*_total` and
-`*_grand_total` counters); the per-decision `crowdsec_decisions` labels are not rewritten.
+`*_grand_total` counters); the per-decision `crowdsec_decisions{scenario}` is not rewritten (also not by the _alert_ label extraction rules).
 A malformed rule fails fast at startup.
+
+## Alert label extraction rules
+
+A single CrowdSec alert carries a lot of data. For example:
+
+- metadata annotations (eg. "which argument matched a rule", "which native_rule ID matched")
+- all implied decisions from that alert (along with their own metadata)
+- all occurred events that led to this alert being formed (along with their own metadata)
+- leaky bucket configuration
+- which machine identified the alert
+- which remote IP / network details were inferred
+- scenario information
+
+Most of the strictly-formatted data is already represented as alert labels.
+But some data is very specific to the way CrowdSec is installed.
+
+For example: When using the [OWASP Core Ruleset](https://github.com/coreruleset/coreruleset) as AppSec WAF rules, the "scenario" label is quasi-useless.
+It carries strings like "anomaly score out-of-band: rce=5, lfi=10, total=15".
+The [scenario rewrite rules](#scenario-rewrites) are not sufficient to gather actual insights here, because the most-interesting fact is "which CRS rule actually triggered", yet this is only exposed as event metadata.
+
+Using [JSONata](https://jsonata.org/) expressions, you can map arbitrary response content from a LAPI-returned `Alert` into metric labels on the `crowdsec_alerts`-metric labelset.
+
+For this, provide the YAML-configuration as the value to the `LABEL_EXTRACTION_RULES` environment variable. (You may also set `LABEL_EXTRACTION_RULES=file:/some/path` to read in that file instead, if you prefer not to have multiline yaml as an env var value)
+
+- You can also override some existing labels. See [alert.py overridable_builtin_labels](./src/main/python/models/alert.py#Alert.overridable_builtin_labels) for which.
+- Any non-matching query (ie. yielding `null` or `undefined`), will not add or override any label value.
+- All rules are executed on the raw response from LAPI. Previous rules do _not_ propagate mutations to later ones.
+- Additional labels are only represented at the `crowdsec_alerts` metric. Overridden labels are consistent across all metrics.
+
+### JSONata Environment
+
+In addition to the [standard JSONata functions](https://docs.jsonata.org/string-functions), the environment offers the following functions:
+
+| Function                            | Doc                                                                                               |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `$sha256(str)` (signature `<s-:s>`) | lowercase 64-char hex SHA-256 of UTF-8 bytes from string (or `undefined` if `str` is `undefined`) |
+
+### For example
+
+```yaml
+- label: "scenario"
+  # this just takes the last "OWASP native rule" event message as the scenario.
+  # Eg. yielding scenario="URL file extension is restricted by policy"
+  jsonata_expression: |
+      $sort(events[
+        meta[key="message"].value != "Enabling body inspection"
+        and
+        $substring(meta[key="message"].value, 0, 30) != "Inbound Anomaly Score Exceeded"
+        and
+        $substring(meta[key="message"].value, 0, 15) != "Anomaly Scores:"
+        and
+        $substring(meta[key="rule_name"].value, 0, 12) = "native_rule:"
+      ].meta[key="message"].value)[-1]
+- label: "target_fqdn"
+  # and this yields for example target_fqdn="example.com"
+  jsonata_expression: |
+      $sort(events[
+        meta[key="message"].value != "Enabling body inspection"
+        and
+        $substring(meta[key="message"].value, 0, 30) != "Inbound Anomaly Score Exceeded"
+        and
+        $substring(meta[key="message"].value, 0, 15) != "Anomaly Scores:"
+        and
+        $substring(meta[key="rule_name"].value, 0, 12) = "native_rule:"
+        and
+        meta[key="target_fqdn"].value != null
+      ].meta[key="target_fqdn"].value)[-1]
+```
+
+### Attention when having a rule for `scenario`
+
+This label enters the never-pruned grand-total counters. Thus, the value of your JSONata rule must have a low cardinality to prevent overloading the prometheus server (see [notes on high cardinality](#high-cardinality)).
+
+The [scenario rewrites](#scenario-rewrites) still apply after your extraction for `scenario`. Write your sed substitute rules accordingly.
 
 ## TLS
 
@@ -241,6 +316,15 @@ This setting is strongly recommended, when enabling [auth](#auth).
 The exporter can optionally require authentication, either via HTTP BasicAuth (Header `Authorization: Basic base64(username:password)`) or via an Bearer-Token (Header `Authorization: Bearer ...`).
 The associated configuration variables are mutually exclusive.
 This setting is recommended to only be used with [tls](#tls), for obvious reasons.
+
+# Registering with CrowdSec LAPI
+
+To register the exporter with your LAPI instance, you need a `machine` registration.
+You can add one, by exec'ing into the LAPI container and using
+
+```bash
+cscli machines add change_me_machine_id --password change_me -f -
+```
 
 # Dashboard
 

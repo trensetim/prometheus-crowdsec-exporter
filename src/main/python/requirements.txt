@@ -3,3 +3,5 @@ structlog==26.1.0
 urllib3==2.8.0
 requests==2.34.2
 inotify-simple==2.0.1
+jsonata-python==0.7.2
+PyYAML==6.0.3
