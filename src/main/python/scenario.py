@@ -35,6 +35,9 @@ class ScenarioRewriter:
     def __init__(self, rules: list[_Rule]) -> None:
         self._rules = rules
 
+    def __str__(self):
+        return f"ScenarioRewriter(rule_count={len(self._rules)})"
+
     def apply(self, scenario: str) -> str:
         """Apply all configured substitutions to the scenario string, in order."""
         for pattern, replacement, count in self._rules:

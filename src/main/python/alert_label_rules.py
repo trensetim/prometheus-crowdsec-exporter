@@ -136,6 +136,10 @@ class AlertLabelExtractionRuleset:
             if r.label() in Alert.metric_labels() and not r.label() in Alert.overridable_builtin_labels():
                 raise ValueError(f"{AlertLabelExtractionRuleset.__name__}: cannot override protected-builtin label '{r.label()}' by a rule")
 
+    def __str__(self):
+        label_keys = map(lambda r: r.label(), self.rules)
+        return f"AlertLabelExtractionRuleset(rule_labels={list(label_keys)})"
+
     def is_empty(self) -> bool:
         return len(self.rules) == 0
 

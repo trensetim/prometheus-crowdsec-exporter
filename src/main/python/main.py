@@ -25,7 +25,9 @@ def _log_startup_info():
         lapi_timeout = CONFIG.http_timeout_seconds,
         tls_enabled = str(CONFIG.tls is not None),
         auth_type = CONFIG.auth.get_type() if CONFIG.auth is not None else "null",
-        metric_sets = CONFIG.metric_sets
+        metric_sets = CONFIG.metric_sets,
+        scenario_rewriter = str(CONFIG.scenario_rewriter),
+        label_extraction_rules = str(CONFIG.label_extraction_rules),
     )
 
 def _init_logging() -> logging.Logger:
